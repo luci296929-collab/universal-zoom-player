@@ -145,7 +145,23 @@ async function startUrl(raw){
   const url=parsed.href;
   stopPlayback();resetZoom();setup.classList.add("hidden");player.classList.remove("hidden");
   currentSourceUrl=url;
-  if(directUrl(url)){showDirect(url,/m3u8/i.test(url)?"hls":"video");return;}
+
+// Streamtape embed fallback
+const streamtapeMatch = url.match(
+  /^https?:\/\/(?:www\.)?streamtape\.[^/]+\/v\/([A-Za-z0-9_-]+)/i
+);
+
+if (streamtapeMatch) {
+  const embedUrl = "https://streamtape.com/e/" + streamtapeMatch[1];
+  showIframe(embedUrl);
+  $("status").textContent = "Streamtape embed mode";
+  return;
+}
+
+if(directUrl(url)){
+  showDirect(url,/m3u8/i.test(url)?"hls":"video");
+  return;
+}
   $("modeLabel").textContent="Extracting…";
   $("status").textContent="Trying to extract a playable video URL…";
   try{
