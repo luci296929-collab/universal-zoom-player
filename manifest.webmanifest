@@ -1,0 +1,19 @@
+{
+  "name": "Universal Zoom Player",
+  "short_name": "UZ Player",
+  "description": "Mobile video player with pinch zoom, pan and URL extraction",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#050505",
+  "theme_color": "#080808",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
