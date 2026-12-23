@@ -115,6 +115,7 @@ function showIframe(url){
   message("Opened source page in embed mode");
 }
 function directUrl(url){
+  if (/streamtape\./i.test(new URL(url).hostname)) return false;
   return /\.(mp4|webm|ogg|m3u8)(?:$|\?)/i.test(url);
 }
 async function extract(url){
