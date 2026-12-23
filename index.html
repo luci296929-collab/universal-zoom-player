@@ -1,64 +1,126 @@
-<!doctype html>
+
+<!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
-<meta name="theme-color" content="#080808">
-<meta name="description" content="Mobile video player with pinch zoom, pan and URL extraction.">
-<link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" href="icon.svg" type="image/svg+xml">
-<link rel="apple-touch-icon" href="icon.svg">
-<title>Universal Zoom Player</title>
-<link rel="stylesheet" href="style.css">
-<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.15"></script>
-</head>
-<body>
-<section id="setup" class="setup">
-  <div class="brand">UZ<span>PLAYER</span></div>
-  <p class="sub">Paste a video page or direct media URL.</p>
-  <input id="url" type="url" placeholder="https://example.com/video" autocomplete="url">
-  <button id="playUrl" class="primary">Extract &amp; Play</button>
-  <label class="file-button">Choose video from phone
-    <input id="localFile" type="file" accept="video/*">
-  </label>
-  <div id="status" role="status">MP4 · WebM · HLS · supported website extraction</div>
-  <div class="settings">
-    <label for="api">Extractor API URL</label>
-    <input id="api" type="url" value="https://YOUR-BACKEND.example" placeholder="https://your-backend.example">
-    <small>Set this to your deployed FastAPI backend address.</small>
-  </div>
-</section>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101116">
+  <meta name="description" content="Universal Zoom Player">
+  <title>Universal Zoom Player</title>
 
-<main id="player" class="player hidden">
-  <div id="stage" class="stage">
-    <video id="video" playsinline webkit-playsinline preload="metadata"></video>
-    <iframe id="iframe" allow="autoplay; fullscreen; picture-in-picture" allowfullscreen referrerpolicy="no-referrer"></iframe>
-  </div>
-  <div id="gesture" aria-label="Video gesture area"></div>
-  <header class="topbar">
-    <button id="changeUrl" class="glass">URL</button>
-    <div class="zoom-controls">
-      <button id="zoomOut" class="glass">−</button>
-      <button id="zoomReset" class="glass">1×</button>
-      <button id="zoomIn" class="glass">+</button>
-    </div>
-  </header>
-  <div id="toast"></div>
-  <section id="videoControls" class="controls">
-    <input id="seek" type="range" min="0" max="1000" value="0">
-    <div class="control-row">
-      <button id="playPause" class="control-icon">▶</button>
-      <span id="clock">0:00 / 0:00</span>
-      <button id="back10">−10</button>
-      <button id="ahead10">+10</button>
-      <button id="fullScreen">⛶</button>
-    </div>
-    <div class="source-row">
-      <span id="modeLabel">Direct video</span>
-      <button id="openSource">Open source page</button>
-    </div>
-  </section>
-</main>
-<script src="app.js"></script>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="stylesheet" href="./style.css">
+</head>
+
+<body>
+  <main class="app">
+
+    <header class="header">
+      <div class="logo">UZP</div>
+      <div>
+        <h1>Universal Zoom Player</h1>
+        <p>Watch videos with zoom and pan</p>
+      </div>
+    </header>
+
+    <section id="setup" class="setup">
+      <h2>Open a video</h2>
+
+      <label for="url">Video or website URL</label>
+      <input
+        id="url"
+        type="url"
+        placeholder="Paste your video link here"
+        autocomplete="url"
+      >
+
+      <button id="playUrl" class="primary">
+        Extract &amp; Play
+      </button>
+
+      <div class="separator">OR</div>
+
+      <label for="localFile">Play a video from your phone</label>
+      <input id="localFile" type="file" accept="video/*">
+
+      <div class="api-settings">
+        <label for="api">Extractor API URL</label>
+        <input
+          id="api"
+          type="url"
+          placeholder="https://your-backend.onrender.com"
+        >
+        <small>Used for automatic video extraction.</small>
+      </div>
+    </section>
+
+    <section id="player" class="player hidden">
+
+      <div class="player-header">
+        <button id="changeUrl" class="secondary">← Back</button>
+        <span id="modeLabel">Ready</span>
+      </div>
+
+      <div id="stage" class="stage">
+
+        <video
+          id="video"
+          playsinline
+          webkit-playsinline
+          preload="metadata"
+          controls
+        ></video>
+
+        <iframe
+          id="iframe"
+          title="Video player"
+          src="about:blank"
+          allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+          allowfullscreen
+          referrerpolicy="strict-origin-when-cross-origin"
+        ></iframe>
+
+        <div id="gesture" class="gesture"></div>
+
+      </div>
+
+      <div class="controls">
+        <button id="zoomOut" class="secondary">−</button>
+        <button id="zoomReset" class="secondary">1×</button>
+        <button id="zoomIn" class="secondary">+</button>
+      </div>
+
+      <div class="controls">
+        <button id="back10" class="secondary">−10s</button>
+        <button id="playPause" class="secondary">▶</button>
+        <button id="ahead10" class="secondary">+10s</button>
+        <button id="fullScreen" class="secondary">⛶</button>
+      </div>
+
+      <div class="seek-container">
+        <input
+          id="seek"
+          type="range"
+          min="0"
+          max="1000"
+          value="0"
+        >
+        <div id="clock">0:00 / 0:00</div>
+      </div>
+
+      <p id="status" class="status">Ready</p>
+
+      <button id="openSource" class="secondary source-button">
+        Open original website
+      </button>
+
+    </section>
+
+    <div id="toast" class="toast"></div>
+
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+  <script src="./app.js"></script>
 </body>
 </html>
