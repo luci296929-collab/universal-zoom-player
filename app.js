@@ -3,7 +3,7 @@
 
 // ==========================================
 // UNIVERSAL ZOOM PLAYER
-// Version 2.0
+// Version 3.2
 // ==========================================
 
 const DEFAULT_API_BASE =
@@ -55,6 +55,7 @@ let localObjectUrl = null;
 let currentSourceUrl = "";
 let currentMode = "direct";
 let currentHeaders = {};
+let currentProxyUrl = "";
 let seeking = false;
 
 // ==========================================
@@ -104,10 +105,7 @@ function resetZoom() {
 }
 
 function pointDistance(a, b) {
-  return Math.hypot(
-    a.x - b.x,
-    a.y - b.y
-  );
+  return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
 function updatePointer(e) {
@@ -127,14 +125,12 @@ gesture.addEventListener("pointerdown", e => {
 
   if (pointers.size === 2) {
     const p = [...pointers.values()];
-
     pinchDistance = pointDistance(p[0], p[1]);
     pinchZoom = zoom;
 
   } else if (pointers.size === 1) {
     dragX = e.clientX;
     dragY = e.clientY;
-
     originX = panX;
     originY = panY;
   }
@@ -145,7 +141,6 @@ gesture.addEventListener("pointermove", e => {
   if (!pointers.has(e.pointerId)) return;
 
   e.preventDefault();
-
   updatePointer(e);
 
   if (pointers.size === 2) {
@@ -168,7 +163,6 @@ gesture.addEventListener("pointermove", e => {
   } else if (pointers.size === 1 && zoom > 1) {
     panX = originX + e.clientX - dragX;
     panY = originY + e.clientY - dragY;
-
     updateTransform();
   }
 });
@@ -181,7 +175,6 @@ function endPointer(e) {
 
     dragX = p.x;
     dragY = p.y;
-
     originX = panX;
     originY = panY;
   }
@@ -209,10 +202,7 @@ gesture.addEventListener("pointerup", e => {
   }
 });
 
-gesture.addEventListener(
-  "pointercancel",
-  endPointer
-);
+gesture.addEventListener("pointercancel", endPointer);
 
 // ==========================================
 // VIDEO CONTROLS
@@ -248,9 +238,8 @@ $("playPause").onclick = () => {
 
   if (video.paused) {
     video.play().catch(() => {
-      message("Tap play to start");
+      message("Tap Play to start");
     });
-
   } else {
     video.pause();
   }
@@ -284,9 +273,7 @@ video.addEventListener("timeupdate", () => {
     Number.isFinite(video.duration)
   ) {
     $("seek").value =
-      video.currentTime /
-      video.duration *
-      1000;
+      video.currentTime / video.duration * 1000;
   }
 
   $("clock").textContent =
@@ -303,9 +290,7 @@ $("seek").addEventListener("input", e => {
     seeking = true;
 
     video.currentTime =
-      video.duration *
-      Number(e.target.value) /
-      1000;
+      video.duration * Number(e.target.value) / 1000;
   }
 });
 
@@ -325,7 +310,6 @@ $("fullScreen").onclick = () => {
 
   if (document.fullscreenElement) {
     document.exitFullscreen?.();
-
   } else {
     player.requestFullscreen?.();
   }
@@ -369,6 +353,7 @@ function stopPlayback() {
   pointers.clear();
 
   currentHeaders = {};
+  currentProxyUrl = "";
   currentMode = "direct";
   seeking = false;
 
@@ -397,7 +382,6 @@ function showDirect(url, type, headers = {}) {
   video.style.display = "block";
 
   video.pause();
-
   video.removeAttribute("src");
   video.load();
 
@@ -415,9 +399,8 @@ function showDirect(url, type, headers = {}) {
 
   if (isHLS) {
     playHLS(url, currentHeaders);
-
   } else {
-    playMP4(url, currentHeaders);
+    playMP4(url);
   }
 }
 
@@ -425,7 +408,8 @@ function showDirect(url, type, headers = {}) {
 // MP4 / WEBM PLAYBACK
 // ==========================================
 
-function playMP4(url, headers = {}) {
+function playMP4(url) {
+  video.preload = "metadata";
   video.src = url;
   video.load();
 
@@ -433,13 +417,10 @@ function playMP4(url, headers = {}) {
     message("Tap Play to start video");
   });
 
-  if (Object.keys(headers).length) {
-    $("status").textContent =
-      "Media extracted. If playback fails, the website may require request headers that HTML5 video cannot send.";
-  } else {
-    $("status").textContent =
-      "Direct video playback";
-  }
+  $("status").textContent =
+    currentProxyUrl
+      ? "Playing through backend proxy. Seeking is supported."
+      : "Direct video playback";
 }
 
 // ==========================================
@@ -447,23 +428,17 @@ function playMP4(url, headers = {}) {
 // ==========================================
 
 function playHLS(url, headers = {}) {
-  if (
-    window.Hls &&
-    Hls.isSupported()
-  ) {
+  if (window.Hls && Hls.isSupported()) {
     const config = {
       enableWorker: true,
       lowLatencyMode: false
     };
 
-    // Pass supported request headers through HLS.js.
     if (Object.keys(headers).length) {
       config.xhrSetup = xhr => {
-        Object.entries(headers).forEach(
-          ([key, value]) => {
-            xhr.setRequestHeader(key, value);
-          }
-        );
+        Object.entries(headers).forEach(([key, value]) => {
+          xhr.setRequestHeader(key, value);
+        });
       };
     }
 
@@ -472,31 +447,23 @@ function playHLS(url, headers = {}) {
     hls.loadSource(url);
     hls.attachMedia(video);
 
-    hls.on(
-      Hls.Events.MANIFEST_PARSED,
-      () => {
-        video.play().catch(() => {
-          message("Tap Play to start");
-        });
-      }
-    );
+    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      video.play().catch(() => {
+        message("Tap Play to start");
+      });
+    });
 
-    hls.on(
-      Hls.Events.ERROR,
-      (_, data) => {
-        if (data.fatal) {
-          $("status").textContent =
-            "HLS playback failed. The host may block browser requests.";
+    hls.on(Hls.Events.ERROR, (_, data) => {
+      if (data.fatal) {
+        $("status").textContent =
+          "HLS playback failed. The host may block browser requests.";
 
-          message("HLS playback error");
-        }
+        message("HLS playback error");
       }
-    );
+    });
 
   } else if (
-    video.canPlayType(
-      "application/vnd.apple.mpegurl"
-    )
+    video.canPlayType("application/vnd.apple.mpegurl")
   ) {
     video.src = url;
 
@@ -524,11 +491,9 @@ function showIframe(url) {
   video.style.display = "none";
 
   stage.classList.add("iframe-mode");
-
   pointers.clear();
 
   iframe.style.display = "block";
-
   iframe.removeAttribute("sandbox");
 
   iframe.setAttribute(
@@ -536,10 +501,7 @@ function showIframe(url) {
     "autoplay; fullscreen; picture-in-picture; encrypted-media"
   );
 
-  iframe.setAttribute(
-    "allowfullscreen",
-    ""
-  );
+  iframe.setAttribute("allowfullscreen", "");
 
   iframe.setAttribute(
     "referrerpolicy",
@@ -559,9 +521,7 @@ function showIframe(url) {
 function isStreamtape(url) {
   try {
     const host = new URL(url).hostname.toLowerCase();
-
     return /(^|\.)streamtape\.[a-z.]+$/i.test(host);
-
   } catch {
     return false;
   }
@@ -571,9 +531,7 @@ function getStreamtapeEmbed(url) {
   try {
     const parsed = new URL(url);
 
-    if (!isStreamtape(url)) {
-      return null;
-    }
+    if (!isStreamtape(url)) return null;
 
     const match = parsed.pathname.match(
       /^\/(?:v|e)\/([A-Za-z0-9_-]+)/
@@ -581,10 +539,7 @@ function getStreamtapeEmbed(url) {
 
     if (!match) return null;
 
-    return (
-      "https://streamtape.com/e/" +
-      match[1]
-    );
+    return "https://streamtape.com/e/" + match[1];
 
   } catch {
     return null;
@@ -599,7 +554,6 @@ function directUrl(url) {
   try {
     const host = new URL(url).hostname.toLowerCase();
 
-    // Streamtape must be sent to the extractor first.
     if (host.includes("streamtape.")) {
       return false;
     }
@@ -628,22 +582,17 @@ async function extract(url) {
 
   const timer = setTimeout(() => {
     controller.abort();
-  }, 60000);
+  }, 75000);
 
   try {
     const response = await fetch(
       apiBase + "/api/extract",
       {
         method: "POST",
-
         headers: {
           "Content-Type": "application/json"
         },
-
-        body: JSON.stringify({
-          url: url
-        }),
-
+        body: JSON.stringify({ url }),
         signal: controller.signal
       }
     );
@@ -652,11 +601,8 @@ async function extract(url) {
 
     try {
       data = await response.json();
-
     } catch {
-      throw new Error(
-        "Backend returned an invalid response."
-      );
+      throw new Error("Backend returned an invalid response.");
     }
 
     if (!response.ok) {
@@ -669,8 +615,7 @@ async function extract(url) {
 
     if (!data.ok || !data.media_url) {
       throw new Error(
-        data.message ||
-        "No playable media URL was found."
+        data.message || "No playable media URL was found."
       );
     }
 
@@ -708,6 +653,9 @@ function detectMediaType(result) {
     return "hls";
   }
 
+  if (type === "webm") return "webm";
+  if (type === "mp4") return "mp4";
+
   return type || "video";
 }
 
@@ -720,15 +668,12 @@ async function startUrl(raw) {
 
   try {
     parsed = new URL(raw.trim());
-
   } catch {
     message("Enter a valid URL");
     return;
   }
 
-  if (
-    !["http:", "https:"].includes(parsed.protocol)
-  ) {
+  if (!["http:", "https:"].includes(parsed.protocol)) {
     message("Only HTTP and HTTPS links are supported");
     return;
   }
@@ -743,13 +688,7 @@ async function startUrl(raw) {
 
   currentSourceUrl = url;
 
-  // ========================================
-  // STEP 1: DIRECT VIDEO
-  // ========================================
-
-  // Streamtape is intentionally excluded.
-  // It must go through backend extraction.
-
+  // STEP 1: Direct media URL.
   if (directUrl(url)) {
     try {
       showDirect(
@@ -764,24 +703,40 @@ async function startUrl(raw) {
     }
   }
 
-  // ========================================
-  // STEP 2: BACKEND EXTRACTION
-  // ========================================
-
+  // STEP 2: Backend extraction.
   $("modeLabel").textContent = "Extracting…";
-
   $("status").textContent =
-    "Trying to extract MP4 or HLS video…";
+    "Looking for a playable MP4 or HLS stream…";
 
   try {
     const result = await extract(url);
-
     const mediaType = detectMediaType(result);
 
+    let playbackUrl = result.media_url;
+    let playbackHeaders = result.headers || {};
+
+    // MP4/WebM uses the backend proxy when available.
+    if (
+      result.stream_path &&
+      ["mp4", "webm"].includes(mediaType)
+    ) {
+      playbackUrl =
+        apiBase.replace(/\/+$/, "") +
+        result.stream_path;
+
+      playbackHeaders = {};
+      currentProxyUrl = playbackUrl;
+
+      $("modeLabel").textContent = "Proxied Video";
+
+    } else {
+      currentProxyUrl = "";
+    }
+
     showDirect(
-      result.media_url,
+      playbackUrl,
       mediaType,
-      result.headers || {}
+      playbackHeaders
     );
 
     $("status").textContent =
@@ -790,13 +745,16 @@ async function startUrl(raw) {
       ". " +
       (result.title || "");
 
+    if (currentProxyUrl) {
+      $("status").textContent +=
+        " Backend proxy enabled; seeking supported.";
+    }
+
     message("Video extracted successfully");
 
   } catch (err) {
-
-    // ======================================
-    // STEP 3: WEBSITE FALLBACK
-    // ======================================
+    // STEP 3: Original website fallback.
+    currentProxyUrl = "";
 
     const embedUrl =
       getStreamtapeEmbed(url) || url;
@@ -804,8 +762,7 @@ async function startUrl(raw) {
     showIframe(embedUrl);
 
     $("status").textContent =
-      err.message +
-      " Original website fallback.";
+      err.message + " Original website fallback.";
 
     message("Extraction unavailable");
   }
@@ -819,14 +776,11 @@ $("playUrl").onclick = () => {
   startUrl($("url").value);
 };
 
-$("url").addEventListener(
-  "keydown",
-  e => {
-    if (e.key === "Enter") {
-      startUrl($("url").value);
-    }
+$("url").addEventListener("keydown", e => {
+  if (e.key === "Enter") {
+    startUrl($("url").value);
   }
-);
+});
 
 // ==========================================
 // OPEN ORIGINAL WEBSITE
@@ -858,16 +812,11 @@ $("localFile").onchange = e => {
   player.classList.remove("hidden");
 
   localObjectUrl = URL.createObjectURL(file);
-
   currentSourceUrl = "";
 
-  showDirect(
-    localObjectUrl,
-    "local video"
-  );
+  showDirect(localObjectUrl, "local video");
 
-  $("status").textContent =
-    "Playing local video";
+  $("status").textContent = "Playing local video";
 };
 
 // ==========================================
@@ -881,7 +830,9 @@ video.addEventListener("error", () => {
     !currentSourceUrl.startsWith("blob:")
   ) {
     $("status").textContent =
-      "Video playback failed. The URL may have expired, require headers, or be blocked by CORS.";
+      currentProxyUrl
+        ? "Backend proxy playback failed. The media link may have expired or the host may have blocked the request."
+        : "Video playback failed. The URL may have expired, require headers, or be blocked by CORS.";
 
     message("Video playback failed");
   }
@@ -904,6 +855,4 @@ if ("serviceWorker" in navigator) {
   });
 }
 
-console.log(
-  "Universal Zoom Player v2.0 loaded"
-);
+console.log("Universal Zoom Player v3.2 loaded");
