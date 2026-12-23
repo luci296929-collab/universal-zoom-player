@@ -1,4 +1,5 @@
 
+import asyncio
 import ipaddress
 import os
 import socket
@@ -8,17 +9,18 @@ import yt_dlp
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, HttpUrl
+from playwright.async_api import async_playwright
 
 app = FastAPI(
     title="Universal Zoom Player Extractor",
-    version="2.0.0"
+    version="3.0.0"
 )
 
 origins = [
     x.strip()
     for x in os.getenv(
         "ALLOWED_ORIGINS",
-        "http://localhost:8080,http://127.0.0.1:8080"
+        "https://universal-zoom-player.luci296929.workers.dev"
     ).split(",")
     if x.strip()
 ]
@@ -36,64 +38,324 @@ class ExtractRequest(BaseModel):
     url: HttpUrl
 
 
-def validate_public_http_url(raw: str) -> str:
-    parsed = urlparse(raw)
+def validate_public_url(url):
+    parsed = urlparse(url)
 
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise HTTPException(
-            400,
-            "Only public HTTP/HTTPS URLs are accepted."
-        )
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Only HTTP and HTTPS URLs are allowed.")
+
+    if not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("Invalid URL.")
 
     host = parsed.hostname.lower()
 
     if host == "localhost" or host.endswith(
         (".localhost", ".local")
     ):
-        raise HTTPException(
-            400,
-            "Local network destinations are not allowed."
-        )
+        raise ValueError("Local network URLs are not allowed.")
 
     try:
         addresses = socket.getaddrinfo(
             host,
-            parsed.port or (
-                443 if parsed.scheme == "https" else 80
-            )
+            parsed.port or (443 if parsed.scheme == "https" else 80)
         )
 
         for item in addresses:
-            ip = ipaddress.ip_address(item[4][0])
+            address = ipaddress.ip_address(item[4][0])
 
-            if not ip.is_global:
-                raise HTTPException(
-                    400,
-                    "Private or non-public network destinations are not allowed."
+            if not address.is_global:
+                raise ValueError(
+                    "Private network destinations are not allowed."
                 )
 
     except socket.gaierror:
-        raise HTTPException(
-            400,
-            "Could not resolve the website."
-        )
+        raise ValueError("Could not resolve website hostname.")
 
-    return raw
+    return url
 
 
-@app.get("/health")
-def health():
+async def browser_safe_url(url):
+    try:
+        await asyncio.to_thread(validate_public_url, url)
+        return True
+    except Exception:
+        return False
+
+
+def media_type_from_url(url, content_type=""):
+    url_lower = url.lower().split("?")[0]
+    mime = content_type.lower()
+
+    if (
+        ".m3u8" in url_lower
+        or "mpegurl" in mime
+    ):
+        return "hls"
+
+    if (
+        ".mp4" in url_lower
+        or "video/mp4" in mime
+    ):
+        return "mp4"
+
+    if (
+        ".webm" in url_lower
+        or "video/webm" in mime
+    ):
+        return "webm"
+
+    return None
+
+
+def safe_playback_headers(headers):
+    allowed = {
+        "referer",
+        "user-agent",
+        "origin"
+    }
+
     return {
-        "ok": True,
-        "service": "universal-zoom-extractor",
-        "version": "2.0.0"
+        key: value
+        for key, value in headers.items()
+        if key.lower() in allowed
     }
 
 
-def choose_format(info):
-    formats = info.get("formats") or []
+async def extract_with_browser(url):
+    candidates = {}
+    page_title = None
 
-    candidates = []
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage"
+            ]
+        )
+
+        context = await browser.new_context(
+            viewport={
+                "width": 1365,
+                "height": 768
+            },
+            user_agent=(
+                "Mozilla/5.0 (X11; Linux x86_64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            )
+        )
+
+        page = await context.new_page()
+
+        # Block private/local network requests from the page.
+        async def protect_route(route):
+            request_url = route.request.url
+
+            if request_url.startswith(("data:", "blob:", "about:")):
+                await route.continue_()
+                return
+
+            if not await browser_safe_url(request_url):
+                await route.abort()
+                return
+
+            await route.continue_()
+
+        await context.route("**/*", protect_route)
+
+        async def record_response(response):
+            try:
+                if response.status < 200 or response.status >= 300:
+                    return
+
+                request = response.request
+                media_url = response.url
+                content_type = response.headers.get(
+                    "content-type", ""
+                )
+
+                media_type = media_type_from_url(
+                    media_url,
+                    content_type
+                )
+
+                if not media_type:
+                    return
+
+                # Ignore partial video segments and unrelated files.
+                if any(
+                    marker in media_url.lower()
+                    for marker in (
+                        ".ts?",
+                        ".m4s",
+                        ".mp4a",
+                        ".key"
+                    )
+                ):
+                    return
+
+                headers = await request.all_headers()
+
+                candidates[media_url] = {
+                    "url": media_url,
+                    "type": media_type,
+                    "headers": safe_playback_headers(headers),
+                    "content_type": content_type,
+                    "status": response.status
+                }
+
+            except Exception:
+                pass
+
+        page.on("response", record_response)
+
+        try:
+            try:
+                await page.goto(
+                    url,
+                    wait_until="domcontentloaded",
+                    timeout=25000
+                )
+            except Exception:
+                # Some video pages never finish loading.
+                pass
+
+            # Give JavaScript players time to create media requests.
+            await page.wait_for_timeout(9000)
+
+            # Ask existing HTML5 video elements to begin loading.
+            try:
+                await page.evaluate("""
+                    async () => {
+                        const videos = [...document.querySelectorAll('video')];
+
+                        for (const video of videos) {
+                            video.muted = true;
+                            video.preload = 'auto';
+
+                            try {
+                                await video.play();
+                            } catch (_) {}
+                        }
+                    }
+                """)
+
+                await page.wait_for_timeout(5000)
+
+            except Exception:
+                pass
+
+            try:
+                page_title = await page.title()
+            except Exception:
+                pass
+
+            # Also inspect video/source elements in the DOM.
+            try:
+                dom_sources = await page.evaluate("""
+                    () => {
+                        const urls = [];
+
+                        document.querySelectorAll(
+                            'video, video source, source'
+                        ).forEach(element => {
+                            if (element.currentSrc) {
+                                urls.push(element.currentSrc);
+                            }
+
+                            if (element.src) {
+                                urls.push(element.src);
+                            }
+                        });
+
+                        return [...new Set(urls)];
+                    }
+                """)
+
+                for media_url in dom_sources:
+                    media_type = media_type_from_url(media_url)
+
+                    if media_type:
+                        candidates.setdefault(
+                            media_url,
+                            {
+                                "url": media_url,
+                                "type": media_type,
+                                "headers": {
+                                    "referer": url
+                                },
+                                "content_type": "",
+                                "status": None
+                            }
+                        )
+
+            except Exception:
+                pass
+
+        finally:
+            await browser.close()
+
+    if not candidates:
+        return None
+
+    # Prefer MP4, then HLS, then WebM.
+    priority = {
+        "mp4": 0,
+        "hls": 1,
+        "webm": 2
+    }
+
+    selected = sorted(
+        candidates.values(),
+        key=lambda item: priority.get(item["type"], 9)
+    )[0]
+
+    return {
+        "ok": True,
+        "extractable": True,
+        "title": page_title,
+        "media_url": selected["url"],
+        "media_type": selected["type"],
+        "headers": selected["headers"],
+        "extraction_method": "playwright",
+        "note": (
+            "Browser-detected media URL. Playback may still depend "
+            "on temporary tokens, cookies, CORS and host restrictions."
+        )
+    }
+
+
+def extract_with_ytdlp(url):
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "format": "best[protocol^=http][vcodec!=none]/best",
+        "socket_timeout": 25,
+        "retries": 2,
+        "extractor_retries": 2,
+        "cachedir": False
+    }
+
+    with yt_dlp.YoutubeDL(options) as ydl:
+        info = ydl.extract_info(url, download=False)
+
+    if not info:
+        return None
+
+    if info.get("entries"):
+        info = next(
+            (entry for entry in info["entries"] if entry),
+            None
+        )
+
+    if not info:
+        return None
+
+    formats = info.get("formats") or []
+    choices = []
 
     for fmt in formats:
         media_url = fmt.get("url")
@@ -106,87 +368,35 @@ def choose_format(info):
             "http",
             "https",
             "m3u8",
-            "m3u8_native",
-            "http_dash_segments"
+            "m3u8_native"
         ):
             continue
 
-        candidates.append(fmt)
+        if fmt.get("vcodec") == "none":
+            continue
 
-    if not candidates and info.get("url"):
-        return info
+        choices.append(fmt)
 
-    def score(fmt):
-        has_video = fmt.get("vcodec") not in (None, "none")
-        has_audio = fmt.get("acodec") not in (None, "none")
-        is_mp4 = fmt.get("ext") == "mp4"
-        is_hls = "m3u8" in (
-            fmt.get("protocol") or ""
-        ).lower()
-
-        return (
-            0 if has_video and has_audio else 1,
-            0 if is_mp4 else 1,
-            0 if is_hls else 1,
-            -(fmt.get("height") or 0)
+    if choices:
+        choices.sort(
+            key=lambda f: (
+                0 if f.get("ext") == "mp4" else 1,
+                -(f.get("height") or 0)
+            )
         )
 
-    candidates.sort(key=score)
+        chosen = choices[0]
 
-    return candidates[0] if candidates else None
+    elif info.get("url"):
+        chosen = info
 
+    else:
+        return None
 
-def extract_video(raw):
-    options = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "noplaylist": True,
-        "format": "best[protocol^=http][vcodec!=none]/best",
-        "socket_timeout": 25,
-        "retries": 2,
-        "extractor_retries": 2,
-        "ignoreerrors": False,
-        "nocheckcertificate": False,
-        "cachedir": False,
-    }
-
-    with yt_dlp.YoutubeDL(options) as ydl:
-        info = ydl.extract_info(
-            raw,
-            download=False
-        )
-
-    if not info:
-        raise ValueError("No media information found.")
-
-    if info.get("entries"):
-        info = next(
-            (
-                entry
-                for entry in info["entries"]
-                if entry
-            ),
-            None
-        )
-
-    if not info:
-        raise ValueError("No playable video found.")
-
-    chosen = choose_format(info)
-
-    if not chosen:
-        return {
-            "ok": False,
-            "extractable": False,
-            "title": info.get("title"),
-            "message": "No direct MP4 or HLS stream was found."
-        }
-
-    media_url = chosen.get("url") or info.get("url")
+    media_url = chosen.get("url")
 
     if not media_url:
-        raise ValueError("The extractor returned no media URL.")
+        return None
 
     protocol = (
         chosen.get("protocol")
@@ -200,10 +410,10 @@ def extract_video(raw):
         or ""
     ).lower()
 
-    is_hls = (
-        "m3u8" in protocol
-        or ext == "m3u8"
-        or ".m3u8" in media_url.lower()
+    media_type = (
+        "hls"
+        if "m3u8" in protocol or ext == "m3u8"
+        else ext or "video"
     )
 
     headers = (
@@ -212,16 +422,6 @@ def extract_video(raw):
         or {}
     )
 
-    safe_headers = {
-        key: value
-        for key, value in headers.items()
-        if key.lower() in (
-            "referer",
-            "user-agent",
-            "origin"
-        )
-    }
-
     return {
         "ok": True,
         "extractable": True,
@@ -229,40 +429,67 @@ def extract_video(raw):
         "thumbnail": info.get("thumbnail"),
         "duration": info.get("duration"),
         "media_url": media_url,
-        "media_type": "hls" if is_hls else (ext or "video"),
-        "format": {
-            "ext": ext,
-            "height": chosen.get("height"),
-            "width": chosen.get("width"),
-            "protocol": protocol
-        },
-        "headers": safe_headers,
-        "note": (
-            "Playback depends on browser support, CORS, "
-            "temporary URL validity and any required request headers."
-        )
+        "media_type": media_type,
+        "headers": safe_playback_headers(headers),
+        "extraction_method": "yt-dlp"
+    }
+
+
+@app.get("/health")
+def health():
+    return {
+        "ok": True,
+        "service": "universal-zoom-extractor",
+        "version": "3.0.0",
+        "browser_extraction": True
     }
 
 
 @app.post("/api/extract")
-def extract(req: ExtractRequest):
-    raw = validate_public_http_url(str(req.url))
-
+async def extract(req: ExtractRequest):
     try:
-        result = extract_video(raw)
+        url = validate_public_url(str(req.url))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc)
+        )
 
-        result["source_url"] = raw
+    # First attempt: browser network detection.
+    try:
+        result = await asyncio.wait_for(
+            extract_with_browser(url),
+            timeout=45
+        )
 
-        return result
-
-    except HTTPException:
-        raise
+        if result:
+            result["source_url"] = url
+            return result
 
     except Exception:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "Extraction failed. This website may be unsupported, "
-                "protected, login-restricted or unavailable."
-            )
+        pass
+
+    # Second attempt: yt-dlp.
+    try:
+        result = await asyncio.to_thread(
+            extract_with_ytdlp,
+            url
         )
+
+        if result:
+            result["source_url"] = url
+            return result
+
+    except Exception:
+        pass
+
+    return {
+        "ok": False,
+        "extractable": False,
+        "source_url": url,
+        "message": (
+            "No supported MP4 or HLS stream was detected. "
+            "The website may require a manual play action, "
+            "authentication, DRM, or browser interaction."
+        )
+    }
