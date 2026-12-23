@@ -1,20 +1,30 @@
+
 import asyncio
 import ipaddress
 import os
 import re
 import socket
-from urllib.parse import urlparse
+import time
+import uuid
+from urllib.parse import urljoin, urlparse
 
+import httpx
 import yt_dlp
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, HttpUrl
 from playwright.async_api import async_playwright
 
 
+VERSION = "3.2.0"
+EXTRACTION_CACHE_TTL = 45
+STREAM_TOKEN_TTL = 900
+MAX_REDIRECTS = 5
+
 app = FastAPI(
     title="Universal Zoom Player Extractor",
-    version="3.1.0"
+    version=VERSION
 )
 
 origins = [
@@ -30,13 +40,27 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type"]
+    allow_methods=["GET", "HEAD", "POST", "OPTIONS"],
+    allow_headers=["*"],
+    expose_headers=[
+        "Accept-Ranges",
+        "Content-Length",
+        "Content-Range",
+        "Content-Type",
+        "ETag",
+        "Last-Modified"
+    ]
 )
 
 
 class ExtractRequest(BaseModel):
     url: HttpUrl
+
+
+# Short-lived in-memory stores. They are cleared when the service restarts.
+stream_tokens = {}
+extraction_cache = {}
+host_validation_cache = {}
 
 
 def validate_public_url(url):
@@ -50,23 +74,48 @@ def validate_public_url(url):
 
     host = parsed.hostname.lower()
 
-    if host == "localhost" or host.endswith((".localhost", ".local")):
+    if host == "localhost" or host.endswith(
+        (".localhost", ".local", ".internal")
+    ):
         raise ValueError("Local network URLs are not allowed.")
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    cache_key = (host, port)
+    now = time.time()
+
+    cached = host_validation_cache.get(cache_key)
+
+    if cached and cached["expires"] > now:
+        if not cached["public"]:
+            raise ValueError("Private network destinations are not allowed.")
+        return str(url)
 
     try:
         addresses = socket.getaddrinfo(
             host,
-            parsed.port or (443 if parsed.scheme == "https" else 80)
+            port,
+            type=socket.SOCK_STREAM
         )
 
         if not addresses:
             raise ValueError("Could not resolve website hostname.")
 
+        public = True
+
         for item in addresses:
             address = ipaddress.ip_address(item[4][0])
 
             if not address.is_global:
-                raise ValueError("Private network destinations are not allowed.")
+                public = False
+                break
+
+        host_validation_cache[cache_key] = {
+            "public": public,
+            "expires": now + 300
+        }
+
+        if not public:
+            raise ValueError("Private network destinations are not allowed.")
 
     except socket.gaierror:
         raise ValueError("Could not resolve website hostname.")
@@ -96,12 +145,60 @@ def media_type_from_url(url, content_type=""):
 
 def safe_playback_headers(headers):
     allowed = {"referer", "user-agent", "origin"}
+    result = {}
 
-    return {
-        key.lower(): value
-        for key, value in headers.items()
-        if key.lower() in allowed
+    for key, value in (headers or {}).items():
+        key = str(key).lower()
+        value = str(value)
+
+        if key in allowed and "\r" not in value and "\n" not in value:
+            result[key] = value
+
+    return result
+
+
+def cleanup_stores():
+    now = time.time()
+
+    for token in list(stream_tokens):
+        if stream_tokens[token]["expires"] <= now:
+            stream_tokens.pop(token, None)
+
+    for key in list(extraction_cache):
+        if extraction_cache[key]["expires"] <= now:
+            extraction_cache.pop(key, None)
+
+    for key in list(host_validation_cache):
+        if host_validation_cache[key]["expires"] <= now:
+            host_validation_cache.pop(key, None)
+
+
+def create_stream_token(result):
+    cleanup_stores()
+
+    token = uuid.uuid4().hex
+
+    stream_tokens[token] = {
+        "media_url": result["media_url"],
+        "media_type": result["media_type"],
+        "headers": safe_playback_headers(result.get("headers")),
+        "source_url": result.get("source_url"),
+        "expires": time.time() + STREAM_TOKEN_TTL
     }
+
+    return token
+
+
+def prepare_result(result, source_url):
+    result = dict(result)
+    result["source_url"] = source_url
+
+    if result.get("media_type") in ("mp4", "webm"):
+        token = create_stream_token(result)
+        result["extract_id"] = token
+        result["stream_path"] = f"/api/stream/{token}"
+
+    return result
 
 
 async def extract_with_browser(url):
@@ -117,7 +214,11 @@ async def extract_with_browser(url):
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage"]
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--autoplay-policy=no-user-gesture-required"
+            ]
         )
 
         context = await browser.new_context(
@@ -130,10 +231,16 @@ async def extract_with_browser(url):
         )
 
         page = await context.new_page()
-        page.set_default_timeout(3000)
+        page.set_default_timeout(1800)
 
-        async def protect_route(route):
-            request_url = route.request.url
+        # Avoid spending time downloading decorative resources.
+        async def route_handler(route):
+            request = route.request
+            request_url = request.url
+
+            if request.resource_type in ("image", "font"):
+                await route.abort()
+                return
 
             if request_url.startswith(("data:", "blob:", "about:")):
                 await route.continue_()
@@ -145,7 +252,7 @@ async def extract_with_browser(url):
             except Exception:
                 await route.abort()
 
-        await context.route("**/*", protect_route)
+        await context.route("**/*", route_handler)
 
         async def record_response(response):
             try:
@@ -163,8 +270,6 @@ async def extract_with_browser(url):
                 if not media_type:
                     return
 
-                diagnostics["media_responses_seen"] += 1
-
                 request_headers = await response.request.all_headers()
 
                 candidates[media_url] = {
@@ -175,6 +280,8 @@ async def extract_with_browser(url):
                     "status": response.status
                 }
 
+                diagnostics["media_responses_seen"] += 1
+
             except Exception:
                 pass
 
@@ -184,93 +291,19 @@ async def extract_with_browser(url):
 
         page.on("response", on_response)
 
-        try:
-            try:
-                await page.goto(
-                    url,
-                    wait_until="domcontentloaded",
-                    timeout=25000
-                )
-            except Exception:
-                pass
+        selectors = [
+            "button[aria-label*='play' i]",
+            "button[title*='play' i]",
+            "[role='button'][aria-label*='play' i]",
+            ".plyr__control--overlaid",
+            ".vjs-big-play-button",
+            ".jw-icon-play",
+            ".jw-display-icon-container",
+            ".dplayer-play-icon",
+            ".video-play-button"
+        ]
 
-            await page.wait_for_timeout(5000)
-
-            try:
-                diagnostics["page_title"] = await page.title()
-            except Exception:
-                pass
-
-            # Inspect the page and its frames for recognised video controls.
-            selectors = [
-                "button[aria-label*='play' i]",
-                "button[title*='play' i]",
-                "[role='button'][aria-label*='play' i]",
-                "[title*='play' i]",
-                ".plyr__control--overlaid",
-                ".vjs-big-play-button",
-                ".jw-icon-play",
-                ".jw-display-icon-container",
-                ".dplayer-play-icon",
-                ".video-play-button"
-            ]
-
-            for frame in list(page.frames):
-                try:
-                    diagnostics["frames_seen"].append(
-                        frame.url[:250]
-                    )
-                except Exception:
-                    pass
-
-                for selector in selectors:
-                    if diagnostics["play_controls_clicked"] >= 5:
-                        break
-
-                    try:
-                        locator = frame.locator(selector).first
-                        count = await frame.locator(selector).count()
-
-                        if count == 0:
-                            continue
-
-                        if not await locator.is_visible():
-                            continue
-
-                        await locator.click(timeout=2500)
-                        diagnostics["play_controls_clicked"] += 1
-                        await page.wait_for_timeout(2500)
-
-                    except Exception:
-                        continue
-
-                if diagnostics["play_controls_clicked"] >= 5:
-                    break
-
-            # Try starting native HTML5 video elements.
-            for frame in list(page.frames):
-                try:
-                    await frame.evaluate("""
-                        () => {
-                            document.querySelectorAll('video').forEach(v => {
-                                v.muted = true;
-                                v.preload = 'auto';
-                                try {
-                                    const result = v.play();
-                                    if (result && result.catch) {
-                                        result.catch(() => {});
-                                    }
-                                } catch (_) {}
-                            });
-                        }
-                    """)
-                except Exception:
-                    pass
-
-            # Allow player requests to arrive after the click.
-            await page.wait_for_timeout(10000)
-
-            # Inspect video and source elements in every accessible frame.
+        async def inspect_frames():
             for frame in list(page.frames):
                 try:
                     sources = await frame.evaluate("""
@@ -306,6 +339,74 @@ async def extract_with_browser(url):
                 except Exception:
                     pass
 
+        try:
+            try:
+                await page.goto(
+                    url,
+                    wait_until="domcontentloaded",
+                    timeout=16000
+                )
+            except Exception:
+                pass
+
+            try:
+                diagnostics["page_title"] = await page.title()
+            except Exception:
+                pass
+
+            for frame in list(page.frames):
+                try:
+                    diagnostics["frames_seen"].append(frame.url[:250])
+                except Exception:
+                    pass
+
+                if candidates:
+                    break
+
+                for selector in selectors:
+                    try:
+                        locator = frame.locator(selector).first
+
+                        if await locator.is_visible():
+                            await locator.click(timeout=1200)
+                            diagnostics["play_controls_clicked"] += 1
+                            break
+
+                    except Exception:
+                        continue
+
+                if diagnostics["play_controls_clicked"]:
+                    break
+
+            # Ask native HTML5 players to start.
+            for frame in list(page.frames):
+                try:
+                    await frame.evaluate("""
+                        () => {
+                            document.querySelectorAll('video').forEach(v => {
+                                v.muted = true;
+                                v.preload = 'auto';
+
+                                try {
+                                    const p = v.play();
+                                    if (p && p.catch) p.catch(() => {});
+                                } catch (_) {}
+                            });
+                        }
+                    """)
+                except Exception:
+                    pass
+
+            # Poll for a short time and stop immediately once media is found.
+            deadline = time.monotonic() + 8
+
+            while time.monotonic() < deadline and not candidates:
+                await inspect_frames()
+                await asyncio.sleep(0.4)
+
+            if not candidates:
+                await inspect_frames()
+
         finally:
             if response_tasks:
                 await asyncio.gather(
@@ -338,7 +439,7 @@ async def extract_with_browser(url):
         "media_url": selected["url"],
         "media_type": selected["type"],
         "headers": selected["headers"],
-        "extraction_method": "playwright-v3.1",
+        "extraction_method": "playwright-v3.2",
         "diagnostics": diagnostics
     }
 
@@ -350,9 +451,9 @@ def extract_with_ytdlp(url):
         "skip_download": True,
         "noplaylist": True,
         "format": "best[protocol^=http][vcodec!=none]/best",
-        "socket_timeout": 25,
-        "retries": 2,
-        "extractor_retries": 2,
+        "socket_timeout": 18,
+        "retries": 1,
+        "extractor_retries": 1,
         "cachedir": False
     }
 
@@ -442,9 +543,11 @@ def health():
     return {
         "ok": True,
         "service": "universal-zoom-extractor",
-        "version": "3.1.0",
+        "version": VERSION,
         "browser_extraction": True,
-        "interactive_player_detection": True
+        "interactive_player_detection": True,
+        "mp4_proxy": True,
+        "range_requests": True
     }
 
 
@@ -455,23 +558,36 @@ async def extract(req: ExtractRequest):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    cleanup_stores()
+
+    cached = extraction_cache.get(url)
+
+    if cached and cached["expires"] > time.time():
+        return prepare_result(cached["result"], url)
+
     browser_diagnostics = None
 
     try:
         result = await asyncio.wait_for(
             extract_with_browser(url),
-            timeout=55
+            timeout=28
         )
 
         if result and result.get("extractable"):
             result["source_url"] = url
-            return result
+            extraction_cache[url] = {
+                "result": result,
+                "expires": time.time() + EXTRACTION_CACHE_TTL
+            }
+            return prepare_result(result, url)
 
         if result:
             browser_diagnostics = result.get("diagnostics")
 
     except asyncio.TimeoutError:
-        browser_diagnostics = {"error": "Browser extraction timed out."}
+        browser_diagnostics = {
+            "error": "Browser extraction timed out."
+        }
 
     except Exception as exc:
         browser_diagnostics = {
@@ -479,15 +595,21 @@ async def extract(req: ExtractRequest):
         }
 
     try:
-        result = await asyncio.to_thread(
-            extract_with_ytdlp,
-            url
+        result = await asyncio.wait_for(
+            asyncio.to_thread(extract_with_ytdlp, url),
+            timeout=22
         )
 
         if result:
             result["source_url"] = url
-            return result
+            extraction_cache[url] = {
+                "result": result,
+                "expires": time.time() + EXTRACTION_CACHE_TTL
+            }
+            return prepare_result(result, url)
 
+    except asyncio.TimeoutError:
+        ytdlp_error = "yt-dlp extraction timed out."
     except Exception as exc:
         ytdlp_error = str(exc)[:300]
     else:
@@ -499,9 +621,133 @@ async def extract(req: ExtractRequest):
         "source_url": url,
         "message": (
             "No supported media stream was detected. "
-            "The player may require an interaction, authentication, "
+            "The player may require authentication, a manual interaction, "
             "or may use DRM or an unsupported streaming format."
         ),
         "diagnostics": browser_diagnostics,
         "ytdlp_error": ytdlp_error
     }
+
+
+async def open_upstream(media_url, headers, range_header):
+    current_url = validate_public_url(media_url)
+
+    request_headers = {
+        "user-agent": headers.get(
+            "user-agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+        )
+    }
+
+    for key in ("referer", "origin"):
+        if headers.get(key):
+            request_headers[key] = headers[key]
+
+    if range_header:
+        request_headers["range"] = range_header
+
+    timeout = httpx.Timeout(
+        connect=15,
+        read=60,
+        write=20,
+        pool=15
+    )
+
+    client = httpx.AsyncClient(
+        timeout=timeout,
+        follow_redirects=False
+    )
+
+    try:
+        for _ in range(MAX_REDIRECTS + 1):
+            validate_public_url(current_url)
+
+            request = client.build_request(
+                "GET",
+                current_url,
+                headers=request_headers
+            )
+
+            response = await client.send(request, stream=True)
+
+            if response.status_code in (301, 302, 303, 307, 308):
+                location = response.headers.get("location")
+                await response.aclose()
+
+                if not location:
+                    raise HTTPException(
+                        status_code=502,
+                        detail="Media server returned an invalid redirect."
+                    )
+
+                current_url = urljoin(current_url, location)
+                continue
+
+            return client, response
+
+        raise HTTPException(
+            status_code=502,
+            detail="Too many media server redirects."
+        )
+
+    except Exception:
+        await client.aclose()
+        raise
+
+
+def proxy_response_headers(upstream):
+    result = {
+        "Accept-Ranges": upstream.headers.get("accept-ranges", "bytes")
+    }
+
+    for name in (
+        "content-type",
+        "content-length",
+        "content-range",
+        "etag",
+        "last-modified"
+    ):
+        value = upstream.headers.get(name)
+
+        if value:
+            result[name] = value
+
+    result["Cache-Control"] = "no-store"
+    return result
+
+
+@app.api_route(
+    "/api/stream/{token}",
+    methods=["GET", "HEAD"]
+)
+async def stream_media(token: str, request: Request):
+    cleanup_stores()
+
+    entry = stream_tokens.get(token)
+
+    if not entry or entry["expires"] <= time.time():
+        raise HTTPException(
+            status_code=404,
+            detail="Stream link expired. Extract the video again."
+        )
+
+    # HEAD is useful for some clients, but the player normally uses GET.
+    if request.method == "HEAD":
+        return StreamingResponse(
+            iter(()),
+            status_code=200,
+            headers={"Accept-Ranges": "bytes"}
+        )
+
+    range_header = request.headers.get("range")
+
+    client, upstream = await open_upstream(
+        entry["media_url"],
+        entry["headers"],
+        range_header
+    )
+
+    if upstream.status_code not in (200, 206):
+        status = upstream.status_code
+        await upstream.
